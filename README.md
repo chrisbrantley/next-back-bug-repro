@@ -1,36 +1,59 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Next.js dev-mode bug: Back navigation after `notFound()` detaches the previous page
 
-## Getting Started
+Minimal reproduction for an issue where the previous page becomes non-interactive after navigating to a route that calls `notFound()` and then pressing the browser Back button. **Dev mode only.** Production (`next build && next start`) is unaffected.
 
-First, run the development server:
+## Versions
+
+- `next@16.2.4` (also reproduces on `16.3.0-canary.10` with a different symptom — see below)
+- `react@19.2.4`, `react-dom@19.2.4`
+- App Router
+- Turbopack (default in Next 16)
+- Reproduced in Chrome (latest stable)
+
+## Repro
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
+bun install
 bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. Click the "Click me to test interactivity" button. It increments. Baseline confirmed.
+2. Click the link "Go to /trigger?fail=1". The server component calls `notFound()` and the not-found page renders with HTTP 404.
+3. Press the browser **Back** button.
+4. Click the interactivity button again.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Expected
 
-## Learn More
+The previous page restores cleanly. The interactivity button still works.
 
-To learn more about Next.js, take a look at the following resources:
+## Actual
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+### On `next@16.2.4` (stable)
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The DOM of the home page restores from disk cache and looks correct, but the React tree is detached: clicking the button does nothing, no event handlers fire, and React DevTools shows components with mangled minified internal names (e.g. `ew`, `c8`, `eS`) that don't highlight DOM elements on hover. No console error. The page is silently broken until a manual hard reload.
 
-## Deploy on Vercel
+### On `next@16.3.0-canary.10`
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Same flow throws `Uncaught Error: Connection closed` (twice — StrictMode pair) and Next.js then auto-reloads the document. Final state is interactive. Canary recovers gracefully where stable silently breaks; the underlying state mismatch appears identical.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Diagnostics
+
+- **`Cache-Control: no-store, must-revalidate`** added via `next.config.ts` `headers()` on the document and `_next/static/chunks/*` responses (verified in Network tab). The bug **still reproduces** — Chrome's Back-navigation disk-cache reuse appears to ignore `no-store` here.
+- **DevTools "Disable cache"** consistently makes the bug go away. This is the only fix found short of a hard reload.
+- **bfcache:** the page is *not* bfcache-eligible (HMR WebSocket disqualifies it; confirmed via Application > Back/forward cache > "Test back/forward cache" — "Pages with WebSocket cannot enter back/forward cache"). The bug occurs on a normal Back-restoration, not via bfcache thaw.
+- **Production build (`next build && next start`)** is unaffected.
+
+## Files
+
+```
+app/
+  layout.tsx                ← bare <html><body>{children}</body></html>
+  page.tsx                  ← link to /trigger?fail=1 + InteractivityTest island
+  InteractivityTest.tsx     ← "use client" useState button (the interactivity probe)
+  trigger/page.tsx          ← server component, calls notFound() if fail=1
+  not-found.tsx             ← static "404" page
+```
+
+No external dependencies beyond Next/React.
